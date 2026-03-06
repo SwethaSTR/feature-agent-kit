@@ -1,19 +1,162 @@
 ---
 name: scale-test
-description: "Analyse TR Scale Test failures for Cobalt Static Content. Prompts for user approval before every action. Supports Full Scale (TR framework) and Mini Scale (JMeter/local) modes."
+description: "Analyse TR Scale Test failures and run Mini Scale load tests for any HTTP service. Supports Full Scale (TR framework) failure analysis and Mini Scale (autocannon) load testing with terminal + browser results."
 ---
 
 # Scale Test Skill
 
-Investigate TR Scale Test failures and prepare reproduction/validation steps for Cobalt Static Content.
+Two modes — pick the one that fits your situation:
+
+| Mode                    | When to use                                               | What it does                                                         |
+| ----------------------- | --------------------------------------------------------- | -------------------------------------------------------------------- |
+| **Mini Scale**          | Validate a fix under load on your local or staging server | Runs autocannon load test → terminal results + HTML report in Chrome |
+| **Full Scale analysis** | TR Full Scale test failed in QED / Prod                   | Investigates failure, traces root cause, recommends fix              |
 
 **MANDATORY: Stop and ask user approval at EVERY gate marked [STOP]. Never proceed past a gate without explicit user approval.**
 
 ---
 
-## STAGE 0 — GATHER CONTEXT [STOP]
+## MINI SCALE TEST — Quick load test for any developer
 
-Ask the user ONE question at a time using AskUserQuestion:
+Use this when you want to verify that your feature/fix holds up under concurrent load.
+
+### Stage M0 — CONFIGURE [STOP]
+
+Ask the user ONE question at a time:
+
+**Q1: What is your target URL?**
+
+- Local dev server (e.g. `https://localhost:8443`)
+- QED environment (e.g. `https://j1.next.qed.westlaw.com`)
+- Custom URL
+
+**Q2: Which endpoints should be tested?**
+
+- List the URL paths (e.g. `/WestlawNext/js/Document/Widget/MyWidget.js`)
+- Or: test all endpoints relevant to your feature
+- For each: name, path, HTTP method, expected status code
+
+**Q3: Load profile — use defaults or customise?**
+
+- Defaults: 20 users, 30s per endpoint, p95 < 500ms, error rate < 1%
+- Custom: specify concurrentUsers, durationSeconds, p95ThresholdMs
+
+Print config summary and **STOP**:
+
+```
+=== MINI SCALE TEST CONFIG ===
+Target:      <URL>
+Users:       <concurrentUsers>
+Duration:    <durationSeconds>s per endpoint
+p95 gate:    < <p95ThresholdMs>ms
+Error gate:  < 1%
+Endpoints:
+  1. <method> <path>  (<name>)
+  2. ...
+=== Proceed to run? ===
+```
+
+---
+
+### Stage M1 — SETUP
+
+1. Check `autocannon` is installed:
+
+```bash
+node -e "require('autocannon')" 2>&1 || npm install autocannon
+```
+
+2. Write the developer's values into `MiniScaleTest/load-test.config.js`:
+
+```js
+'use strict';
+module.exports = {
+    baseUrl: '<target URL>',
+    concurrentUsers: <N>,
+    durationSeconds: <N>,
+    p95ThresholdMs: <N>,
+    errorRateThresholdPct: 1,
+    endpoints: [
+        { name: '<name>', path: '<path>', method: 'GET', expectStatus: 200 },
+        // ...
+    ],
+    globalHeaders: { 'Cache-Control': 'no-cache' },
+    rejectUnauthorized: false,   // set true for real environments
+    outputDir: './MiniScaleTest/results',
+    openBrowser: true
+};
+```
+
+3. Confirm the target server is running before proceeding.
+
+---
+
+### Stage M2 — RUN [STOP]
+
+Run the test and capture all output:
+
+```bash
+node MiniScaleTest/load-test.js
+```
+
+The runner will:
+
+- Show a **live progress bar** in the terminal for each endpoint
+- Print **coloured per-endpoint results** (requests, latency, error rate, PASS/FAIL)
+- Print a **summary table** at the end
+- Save `MiniScaleTest/results/results.json`
+- Generate `MiniScaleTest/results/report.html` and **auto-open it in the browser**
+
+Print results and **STOP**:
+
+```
+=== MINI SCALE TEST RESULTS ===
+
+Endpoint                                 p95     Err%   req/s  Result
+─────────────────────────────────────────────────────────────────────
+<endpoint name>                        <X>ms   <X>%    <X>   PASS/FAIL
+...
+
+Endpoints:   <X>/<total> passed
+OVERALL:     PASS / FAIL
+
+HTML report: MiniScaleTest/results/report.html (opened in browser)
+JSON:        MiniScaleTest/results/results.json
+
+=== Gates passed? Proceed? ===
+```
+
+---
+
+### Stage M3 — INTERPRET
+
+If PASS:
+
+- All endpoints responded within the p95 threshold under the configured load
+- Error rate was below the threshold
+- Feature is safe to proceed to PR
+
+If FAIL — for each failing endpoint, diagnose:
+
+| Symptom          | Likely cause                                                    | Action                                                             |
+| ---------------- | --------------------------------------------------------------- | ------------------------------------------------------------------ |
+| p95 > threshold  | Slow server response, missing cache headers, unoptimised bundle | Profile the endpoint, check server logs                            |
+| Error rate > 1%  | Server crash under load, TLS issue, connection refused          | Check server logs, increase concurrency headroom                   |
+| ERROR in results | Server not running, wrong URL, TLS cert rejected                | Verify server is up, set `rejectUnauthorized: false` for localhost |
+
+Print diagnosis and **STOP** with next steps.
+
+---
+
+## FULL SCALE ANALYSIS — Investigate TR Scale Test failures
+
+Use this when TR Full Scale tests (QED / Prod) have failed and you need to find the root cause.
+
+---
+
+### Stage 0 — GATHER CONTEXT [STOP]
+
+Ask the user ONE question at a time:
 
 **Q1: Do you have existing scale test results to analyse?**
 
@@ -42,98 +185,45 @@ Environment:  <URL>
 
 ---
 
-## STAGE 1 — ANALYSE EXISTING FAILURE [STOP]
+### Stage 1 — ANALYSE EXISTING FAILURE [STOP]
 
-When the user provides error output, extract and analyse these fields:
+When the user provides error output, extract and analyse:
 
-### Parse the failure output
+| Field                   | What to extract                             |
+| ----------------------- | ------------------------------------------- |
+| **Missing selector**    | CSS selector in `no such element` error     |
+| **Failed step**         | Scale test step name                        |
+| **Console errors**      | All `SEVERE` lines from JavaScript console  |
+| **Framework exception** | Full exception message and type             |
+| **Test parameters**     | Semicolon-separated params at end of output |
+| **Source file**         | JS bundle URL where the error originates    |
 
-| Field                   | What to extract                                                  |
-| ----------------------- | ---------------------------------------------------------------- |
-| **Missing selector**    | CSS selector in `no such element` error                          |
-| **Failed step**         | Scale test step name (e.g. `Verify Smart Browse result appears`) |
-| **Console errors**      | All `SEVERE` lines from JavaScript console                       |
-| **Framework exception** | Full exception message and type                                  |
-| **Test parameters**     | Semicolon-separated params at end of output                      |
-| **Source file**         | JS bundle URL where the error originates                         |
-
-### Correlate selector with source code
-
-For each missing CSS selector (e.g. `.co_smartBrowsePillText`):
-
-1. Search JS files:
+**Correlate selector with source code:**
 
 ```bash
-grep -r "co_smartBrowsePillText" \
-  "Products/WestlawNext/js" \
-  "Platform/js" \
-  --include="*.js" -l 2>/dev/null
+grep -r "<selector>" Products/WestlawNext/js Platform/js --include="*.js" -l 2>/dev/null
+grep -r "<selector>" --include="*.scss" -l 2>/dev/null
+git log --oneline -10 -- <relevant files>
 ```
 
-2. Search SCSS for display rules that gate visibility:
+**Root cause categories:**
 
-```bash
-grep -r "co_smartBrowsePillText\|smartBrowseBadge\|co_smartBrowseEnabled" \
-  --include="*.scss" -l 2>/dev/null
-```
+| Category                 | Symptoms                                              |
+| ------------------------ | ----------------------------------------------------- |
+| Timing / race condition  | Element in DOM but hidden; body class not yet applied |
+| Page reload too slow     | Spinner still showing; threshold exceeded             |
+| JavaScript crash         | `Uncaught DOMException: timed out`; renderer timeout  |
+| TOC request failure      | `Status code: -1`; TOC fetch aborted under load       |
+| Body class not applied   | `co_smartBrowseEnabled` never added                   |
+| Element selector changed | CSS class renamed or removed in a recent PR           |
 
-3. Check recent commits that touched these files:
-
-```bash
-git log --oneline -10 -- \
-  "Products/WestlawNext/js/Document/Widget/SmartBrowseToggleButtonWidget.js" \
-  "Products/WestlawNext/js/Indigo/Document/Widget/IndigoToc/IndigoToc.js" \
-  "Products/WestlawNext/js/Indigo/Document/Widget/IndigoToc/SmartBrowseDataProcessor.js"
-```
-
-### Identify root cause category
-
-| Category                     | Symptoms                                                             |
-| ---------------------------- | -------------------------------------------------------------------- |
-| **Timing / race condition**  | Element in DOM but hidden; body class not yet applied                |
-| **Page reload too slow**     | Spinner still showing; threshold exceeded; renderer timeout 60s      |
-| **JavaScript crash**         | `Uncaught DOMException: timed out`; renderer timeout                 |
-| **TOC request failure**      | `Status code: -1`; TOC fetch aborted under load                      |
-| **Body class not applied**   | `co_smartBrowseEnabled` never added; `display:none` never overridden |
-| **Element selector changed** | CSS class renamed or removed in a recent PR                          |
-
-Print analysis and **STOP**:
-
-```
-=== FAILURE ANALYSIS ===
-Missing element:   <CSS selector>
-Expected in:       <DOM location — document body / TOC panel>
-Hidden by CSS:     YES (.co_smartBrowseEnabled not on body) / NO
-Root cause:        <category + file:line evidence>
-
-Console errors:
-  SEVERE: <error 1>
-  SEVERE: <error 2>
-
-Code path that should make element visible:
-  1. <step>
-  2. <step>
-  3. <step>
-
-Race condition / failure point:
-  <exactly where the chain breaks>
-
-=== Does this match your understanding? Proceed to fix recommendation? ===
-```
+Print analysis and **STOP**.
 
 ---
 
-## STAGE 2 — FIX RECOMMENDATION [STOP]
+### Stage 2 — FIX RECOMMENDATION [STOP]
 
-Based on the analysis, present fix options clearly.
-
-For each option show:
-
-- **What it changes** (file, method, lines)
-- **Why it fixes the issue**
-- **Risk level**
-
-Print and **STOP**:
+For each fix option show: file, change, why it fixes the issue, risk level.
 
 ```
 === FIX OPTIONS ===
@@ -144,130 +234,72 @@ Option A: <name>
   Why:     <explanation>
   Risk:    Low / Medium / High
 
-Option B: <name>
-  File:    <path>
-  Change:  <description>
-  Why:     <explanation>
-  Risk:    Low / Medium / High
-
 Recommended: Option <X> because <reason>
 
-=== Which option should I implement? (A / B / Both / Neither) ===
+=== Which option? (A / B / Both / Neither) ===
 ```
 
 **STOP. Wait for explicit user choice.**
 
 ---
 
-## STAGE 3 — PRE-FIX BASELINE [STOP]
-
-Before implementing any fix, run existing unit tests as baseline:
+### Stage 3 — PRE-FIX BASELINE [STOP]
 
 ```bash
-# Run SmartBrowse-specific tests only
-npx jest --testPathPattern="SmartBrowse" --verbose 2>&1 | tail -30
+npx jest --testPathPattern="<feature>" --verbose 2>&1 | tail -30
 ```
 
-Or if using QUnit/Karma:
-
-```bash
-# Check package.json for available test scripts
-cat package.json | grep -A 30 '"scripts"'
-```
-
-Print baseline and **STOP**:
-
-```
-=== BASELINE TESTS ===
-Tests run:    <count>
-Passed:       <count>
-Failed:       <count>
-=== Proceed with implementation? ===
-```
-
-**STOP. Wait for approval.**
+Print baseline and **STOP**.
 
 ---
 
-## STAGE 4 — IMPLEMENT FIX [STOP]
+### Stage 4 — IMPLEMENT FIX [STOP]
 
-Only implement after explicit user approval from Stage 2 and Stage 3.
+Only after explicit approval from Stage 2 and Stage 3.
 
-After implementing, print:
-
-```
-=== CHANGES MADE ===
-File:     <path>
-Method:   <method name>
-Lines:    <before/after diff summary>
-Reason:   <why this fixes the failure>
-=== Run tests to verify? ===
-```
-
-**STOP.**
+Print diff summary and **STOP**.
 
 ---
 
-## STAGE 5 — POST-FIX TESTS [STOP]
+### Stage 5 — POST-FIX TESTS [STOP]
 
-Run the same tests as Stage 3 baseline and compare:
+Run the same tests as Stage 3 and compare before/after counts.
 
-```bash
-npx jest --testPathPattern="SmartBrowse" --verbose 2>&1 | tail -30
-```
-
-Print comparison and **STOP**:
-
-```
-=== POST-FIX TESTS ===
-Before:  <X> passed, <Y> failed
-After:   <X> passed, <Y> failed
-Delta:   <improvement or regression>
-=== Tests pass? Proceed to validation plan? ===
-```
+Print comparison and **STOP**.
 
 ---
 
-## STAGE 6 — FULL SCALE VALIDATION PLAN [STOP]
+### Stage 6 — FULL SCALE VALIDATION PLAN [STOP]
 
-After a fix is implemented and unit tests pass, provide the Full Scale validation plan.
-**Do NOT trigger any scale test automatically.**
+**Never auto-trigger Full Scale tests.**
 
 ```
 === FULL SCALE VALIDATION PLAN ===
 
 Step 1 — Build & Deploy
-  [ ] yarn build (or CI build)
-  [ ] Deploy StaticContent build to QED environment
-  [ ] Confirm build tag on: https://j1.next.qed.westlaw.com/StaticContent_<tag>/version.json
+  [ ] yarn build
+  [ ] Deploy StaticContent build to QED
+  [ ] Confirm build tag at: https://j1.next.qed.westlaw.com/StaticContent_<tag>/version.json
 
 Step 2 — Run Scale Test (coordinate with scale test team)
-  [ ] Feature flow: <WLDocumentCases or relevant flow>
-  [ ] Same document URL: <from test parameters>
-  [ ] Same query text: <from test parameters>
-  [ ] Watch for: .co_smartBrowsePillText selector finding
-  [ ] Watch for: DOMException: timed out in console
+  [ ] Feature flow: <flow name>
+  [ ] Same document URL and query from test parameters
+  [ ] Watch for: selector finding / DOMException in console
 
 Step 3 — Collect Results
   [ ] Paste scale test output back here for re-analysis
 
-Expected after fix:
-  ✓ No THRESHOLD_EXCEEDED on "Verify Smart Browse result appears"
-  ✓ No DOMException: timed out in DocumentTabView.bootstrap.js
-  ✓ No TOC request Status code: -1 cascade
-  ✓ Error rate < 1%
-
 === Confirm this plan and coordinate with your scale test team ===
 ```
 
-**STOP. This is the final gate — do not proceed automatically.**
+**STOP. Final gate — do not proceed automatically.**
 
 ---
 
-## Notes for all stages
+## Notes
 
 - **Never auto-trigger Full Scale tests** — they require AWS infrastructure and team coordination
-- **Always show the user what will run before running it**
-- **Local mini-scale only** if user confirms a local server is running
-- **IAC flags matter** — always check `IAC-SMART-BROWSE-*` flag state in the target env
-- When user pastes error output → go directly to **Stage 1**
+- **Mini Scale only** runs against a server that is already running — check before running
+- **IAC flags** — always check feature flag state (`IAC-*`) in the target environment
+- **Localhost TLS** — always set `rejectUnauthorized: false` in config for `localhost:8443`
+- **HTML report** is self-contained (no internet required) — safe to share with the team
